@@ -1,0 +1,188 @@
+diff --git a/source/common/viscodec_trace.h b/source/common/viscodec_trace.h
+new file mode 100644
+index 000000000..788332326
+--- /dev/null
++++ b/source/common/viscodec_trace.h
+@@ -0,0 +1,78 @@
++/****************************************************************************
++ * viscodec tracing hooks - GPL-2.0-or-later, matching the x265 source tree.
++ * The hooks are inert unless VISCODEC_TRACE=1 is present in the environment.
++ ****************************************************************************/
++
++#ifndef X265_VISCODEC_TRACE_H
++#define X265_VISCODEC_TRACE_H
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include "threading.h"
++
++namespace X265_NS {
++
++class ViscodecTrace
++{
++public:
++    static bool enabled()
++    {
++        return envEnabled("VISCODEC_TRACE");
++    }
++
++    static bool guided()
++    {
++        return envEnabled("VISCODEC_GUIDED");
++    }
++
++    static void emit(const char* phase, const char* scope, const char* key,
++                     int poc = -1, int x = -1, int y = -1,
++                     int qp = -1, long long value = -1)
++    {
++        if (!enabled())
++            return;
++
++        ScopedLock lock(mutex());
++        const unsigned long long seq = (unsigned long long)ATOMIC_INC(&sequence());
++        const unsigned long long ns = (unsigned long long)x265_mdate() * 1000ULL;
++        std::fprintf(stdout,
++            "VISCODEC {\"schemaVersion\":1,\"sequence\":%llu,\"monotonicNs\":\"%llu\","
++            "\"phase\":\"%s\",\"scope\":\"%s\",\"explanationKey\":\"%s\","
++            "\"source\":\"x265-instrumented\",\"frame\":{\"inputIndex\":%d,\"poc\":%d},"
++            "\"region\":{\"x\":%d,\"y\":%d,\"width\":64,\"height\":64},"
++            "\"metrics\":{\"qp\":%d,\"value\":%lld}}\n",
++            seq, ns, phase, scope, key, poc, poc, x, y, qp, value);
++        std::fflush(stdout);
++
++        if (guided())
++        {
++            char command[64];
++            if (!std::fgets(command, sizeof(command), stdin))
++                return;
++        }
++    }
++
++private:
++    static bool envEnabled(const char* name)
++    {
++        const char* env = std::getenv(name);
++        return env && env[0] && std::strcmp(env, "0");
++    }
++
++    static volatile int& sequence()
++    {
++        static volatile int value = 0;
++        return value;
++    }
++
++    static Lock& mutex()
++    {
++        static Lock value;
++        return value;
++    }
++};
++
++}
++
++#endif
+diff --git a/source/encoder/frameencoder.cpp b/source/encoder/frameencoder.cpp
+index 5b64950b4..1da79a9a6 100644
+--- a/source/encoder/frameencoder.cpp
++++ b/source/encoder/frameencoder.cpp
+@@ -35,6 +35,7 @@
+ #include "slicetype.h"
+ #include "nal.h"
+ #include "temporalfilter.h"
++#include "viscodec_trace.h"
+ 
+ #include <iostream>
+ 
+@@ -486,6 +487,7 @@ void FrameEncoder::compressFrame(int layer)
+      * not repeating headers (since AUD is supposed to be the first NAL in the access
+      * unit) */
+     Slice* slice = m_frame[layer]->m_encData->m_slice;
++    ViscodecTrace::emit("ingest", "frame", "frame.compress.start", m_frame[layer]->m_poc);
+ 
+     if (m_param->bEnableEndOfSequence && m_frame[layer]->m_lowres.sliceType == X265_TYPE_IDR && m_frame[layer]->m_poc)
+     {
+@@ -1642,6 +1644,7 @@ void FrameEncoder::processRowEncoder(int intRow, ThreadLocalData& tld, int layer
+         const uint32_t col = curRow.completed;
+         const uint32_t cuAddr = lineStartCUAddr + col;
+         CUData* ctu = curEncData.getPicCTU(cuAddr);
++        ViscodecTrace::emit("partition", "ctu", "ctu.analysis.start", m_frame[layer]->m_poc, col, row, slice->m_sliceQp, cuAddr);
+         const uint32_t bLastCuInSlice = (bLastRowInSlice & (col == numCols - 1)) ? 1 : 0;
+ 
+         /* Must wait for TME to finish before initCTU because both threads
+@@ -1724,6 +1727,7 @@ void FrameEncoder::processRowEncoder(int intRow, ThreadLocalData& tld, int layer
+ 
+         // Does all the CU analysis, returns best top level mode decision
+         Mode& best = tld.analysis.compressCTU(*ctu, *m_frame[layer], m_cuGeoms[m_ctuGeomMap[cuAddr]], rowCoder);
++        ViscodecTrace::emit("prediction", "ctu", "ctu.mode.selected", m_frame[layer]->m_poc, col, row, ctu->m_meanQP, best.rdCost);
+ 
+         /* startPoint > encodeOrder is true when the start point changes for
+         a new GOP but few frames from the previous GOP is still incomplete.
+@@ -1738,6 +1742,7 @@ void FrameEncoder::processRowEncoder(int intRow, ThreadLocalData& tld, int layer
+         /* advance top-level row coder to include the context of this CTU.
+          * if SAO is disabled, rowCoder writes the final CTU bitstream */
+         rowCoder.encodeCTU(*ctu, m_cuGeoms[m_ctuGeomMap[cuAddr]]);
++        ViscodecTrace::emit("transform", "ctu", "ctu.entropy.encoded", m_frame[layer]->m_poc, col, row, ctu->m_meanQP, best.totalBits);
+ 
+         if (m_param->bEnableWavefront && col == 1)
+             // Save CABAC state for next row
+diff --git a/source/encoder/framefilter.cpp b/source/encoder/framefilter.cpp
+index 3f58beedb..c4932f0c8 100644
+--- a/source/encoder/framefilter.cpp
++++ b/source/encoder/framefilter.cpp
+@@ -27,6 +27,7 @@
+ #include "framedata.h"
+ #include "encoder.h"
+ #include "framefilter.h"
++#include "viscodec_trace.h"
+ #include "frameencoder.h"
+ #include "wavefront.h"
+ 
+@@ -569,6 +570,7 @@ void FrameFilter::ParallelFilter::processTasks(int /*workerThreadId*/)
+ 
+ void FrameFilter::processRow(int row, int layer)
+ {
++    ViscodecTrace::emit("filter", "ctu", "filter.row.start", m_frame ? m_frame->m_poc : -1, 0, row);
+     ProfileScopeEvent(filterCTURow);
+ 
+ #if DETAILED_CU_STATS
+diff --git a/source/encoder/ratecontrol.cpp b/source/encoder/ratecontrol.cpp
+index 21fb9e086..3c3677ee2 100644
+--- a/source/encoder/ratecontrol.cpp
++++ b/source/encoder/ratecontrol.cpp
+@@ -32,6 +32,7 @@
+ #include "frame.h"
+ #include "framedata.h"
+ #include "picyuv.h"
++#include "viscodec_trace.h"
+ 
+ #include "encoder.h"
+ #include "slicetype.h"
+@@ -1366,6 +1367,7 @@ int RateControl::rateControlStart(Frame* curFrame, RateControlEntry* rce, Encode
+         rce->keptAsRef = IS_REFERENCED(curFrame);
+     m_predType = getPredictorType(curFrame->m_lowres.sliceType, m_sliceType);
+     rce->poc = m_curSlice->m_poc;
++    ViscodecTrace::emit("rate-control", "frame", "ratecontrol.start", rce->poc, -1, -1, m_curSlice->m_sliceQp, rce->encodeOrder);
+ 
+     if (m_param->bEnableSBRC)
+     {
+diff --git a/source/encoder/slicetype.cpp b/source/encoder/slicetype.cpp
+index 9e2beb0b3..4574d0074 100644
+--- a/source/encoder/slicetype.cpp
++++ b/source/encoder/slicetype.cpp
+@@ -33,6 +33,7 @@
+ 
+ #include "slicetype.h"
+ #include "motion.h"
++#include "viscodec_trace.h"
+ #include "ratecontrol.h"
+ 
+ #if DETAILED_CU_STATS
+@@ -1981,6 +1982,7 @@ bool Lookahead::generatemcstf(Frame * frameEnc, PicList refPic, int poclast)
+ /* called by API thread or worker thread with inputQueueLock acquired */
+ void Lookahead::slicetypeDecide()
+ {
++    ViscodecTrace::emit("lookahead", "gop", "lookahead.slicetype.start");
+     PreLookaheadGroup pre(*this);
+     Lowres* frames[X265_LOOKAHEAD_MAX + X265_BFRAME_MAX + 4];
+     Frame*  list[X265_BFRAME_MAX + 4];

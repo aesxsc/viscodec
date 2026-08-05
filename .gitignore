@@ -1,0 +1,46 @@
+# dependencies and build outputs
+node_modules/
+.next/
+dist/
+.wrangler/
+native/build/
+native/vendor/
+*.obj
+*.o
+*.pdb
+
+# private local application data
+.viscodec/
+outputs/
+sessions/
+traces/
+media/
+*.hevc
+*.h265
+*.y4m
+*.yuv
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.csv
+*.sqlite*
+*.log
+
+# local configuration and editors
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.user
+*.suo
+
+# temporary source checkouts
+.cache/
+.package/
+release/
+.vinext/
+*.tsbuildinfo

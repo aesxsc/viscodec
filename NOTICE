@@ -1,0 +1,11 @@
+viscodec includes an instrumentation patch for the x265 HEVC encoder.
+
+x265 copyright (C) 2013-2026 MulticoreWare, Inc. and contributors.
+x265 is available under GNU GPL version 2 or later, or under a separate
+commercial license from its copyright holders.
+
+Pinned upstream repository: https://github.com/Multicorewareinc/x265
+Pinned revision: 5ab552e6247875fb25389ff8fedb696037ed2e6c
+Instrumentation patch: native/patches/x265-viscodec.patch
+
+No upstream endorsement of viscodec is implied.
