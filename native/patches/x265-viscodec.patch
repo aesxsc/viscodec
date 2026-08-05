@@ -2,13 +2,16 @@ diff --git a/source/CMakeLists.txt b/source/CMakeLists.txt
 index c3814e04e..20c6d38b3 100755
 --- a/source/CMakeLists.txt
 +++ b/source/CMakeLists.txt
-@@ -1122,6 +1122,10 @@ if(CMAKE_RC_COMPILER)
+@@ -1122,6 +1122,13 @@ if(CMAKE_RC_COMPILER)
      # convert X265_LATEST_TAG (ex: 0.7) and X265_TAG_DISTANCE (ex: 103) to
      # @X265_VERSION_MAJOR@,@X265_VERSION_MINOR@,@X265_BRANCH_ID@,@X265_TAG_DISTANCE@
      string(REGEX MATCHALL "([0-9]+)" VERSION_LIST "${X265_LATEST_TAG}")
 +    list(LENGTH VERSION_LIST VERSION_LIST_LENGTH)
 +    if(VERSION_LIST_LENGTH LESS 2)
 +        set(VERSION_LIST 0 0)
++    endif()
++    if(NOT X265_TAG_DISTANCE MATCHES "^[0-9]+$")
++        set(X265_TAG_DISTANCE 0)
 +    endif()
      list(GET VERSION_LIST 0 X265_VERSION_MAJOR)
      list(GET VERSION_LIST 1 X265_VERSION_MINOR)
