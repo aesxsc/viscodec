@@ -29,4 +29,9 @@ test("local control has no session token and source selection uses a file input"
   assert.match(visualizer, /type="file"/);
   assert.match(visualizer, /accept="video\/\*/);
   assert.match(server, /\/api\/sources/);
+  assert.match(visualizer, /waitForEncoder/);
+  assert.match(visualizer, /scheduleRetry/);
+  assert.match(visualizer, /fileInput\.current\.value = ""/);
+  assert.match(launcher, /\/api\/health/);
+  assert.doesNotMatch(launcher, /setTimeout\(\(\) => \{[\s\S]*2500/);
 });

@@ -46,6 +46,64 @@ const phaseMeta: Record<Phase, { label: string; short: string }> = {
   bitstream: { label: "Entropy & bitstream", short: "BS" },
 };
 
+const lessonMeta: Record<Phase, { question: string; what: string; why: string; watch: string }> = {
+  ingest: {
+    question: "How does a video become encoder input?",
+    what: "The decoded picture is separated into one brightness plane and two lower-resolution color planes.",
+    why: "Human vision notices brightness detail more than fine color detail, so 4:2:0 chroma stores less color data with little visible cost.",
+    watch: "The picture itself should look unchanged; this step changes representation, not quality.",
+  },
+  lookahead: {
+    question: "Which frames should predict which other frames?",
+    what: "x265 scans upcoming pictures at low resolution, estimates motion and complexity, then assigns I, P, or B frame roles.",
+    why: "A good GOP structure avoids repeating image content and spends expensive I-frames only where random access or a scene cut needs one.",
+    watch: "Notice the frame type and POC. Encode order can differ from display order when B-frames look both backward and forward.",
+  },
+  "rate-control": {
+    question: "How many bits is this picture allowed to spend?",
+    what: "Rate control converts the chosen CRF and the frame's complexity into a quantizer value and bit budget.",
+    why: "Detailed or important pictures need more precision. Simpler pictures can use a higher QP and save bits without looking worse.",
+    watch: "Lower QP preserves more detail and costs more bits. Compare QP with frame bits rather than reading either number alone.",
+  },
+  partition: {
+    question: "How large should each coding block be?",
+    what: "The encoder tests whether the active 64×64 region is cheaper as one block or as a tree of smaller coding units.",
+    why: "Large smooth areas compress well as large blocks. Edges, texture, and mixed motion usually justify smaller blocks despite extra signaling bits.",
+    watch: "Block borders should become denser around detail and motion boundaries. The highlighted box is the decision currently being traced.",
+  },
+  prediction: {
+    question: "What existing pixels best predict this block?",
+    what: "x265 compares intra directions, reference frames, motion vectors, merge candidates, and skip modes.",
+    why: "The best predictor leaves the smallest error after accounting for the bits needed to describe that predictor.",
+    watch: "Motion arrows show where inter prediction samples come from. Skip or merge means an existing motion choice was reused cheaply.",
+  },
+  transform: {
+    question: "Which prediction errors are worth keeping?",
+    what: "The remaining pixel difference is transformed into frequency coefficients, then quantized according to QP.",
+    why: "Quantization removes precision people are least likely to notice. This is where most irreversible compression loss is introduced.",
+    watch: "The residual view reveals detail the predictor missed. Strong residual energy means more coefficients and usually more bits.",
+  },
+  filter: {
+    question: "What will the decoder actually reconstruct?",
+    what: "x265 rebuilds the coded picture, smooths block edges with deblocking, and applies sample-adaptive offset.",
+    why: "Future frames must reference exactly the same pixels a decoder will see. In-loop filtering also reduces visible blocking and ringing.",
+    watch: "Look along strong block edges and flat gradients. Filtering should soften coding artifacts without erasing real edges.",
+  },
+  bitstream: {
+    question: "How do decisions become HEVC bytes?",
+    what: "CABAC entropy-codes block syntax, motion, and coefficients, then packages them with VPS, SPS, PPS, slice, and SEI NAL units.",
+    why: "Likely symbols receive shorter representations. Parameter sets tell a decoder how to interpret the compressed slice payload.",
+    watch: "Most bytes belong to slice data; parameter sets are small but required to decode the sequence correctly.",
+  },
+};
+
+const overlayMeta = {
+  partitions: { label: "Block decisions", help: "Shows how the picture is divided into coding units." },
+  qp: { label: "Quality map", help: "Shows local quantizer values: lower keeps more detail." },
+  motion: { label: "Motion", help: "Shows the direction of inter-frame prediction." },
+  residual: { label: "Prediction error", help: "Shows image detail that prediction could not explain." },
+} as const;
+
 const phases = Object.keys(phaseMeta) as Phase[];
 
 const demoEvents: TraceEvent[] = Array.from({ length: 96 }, (_, seq) => {
@@ -133,10 +191,13 @@ export function Visualizer() {
   }, [runId, apiBase]);
 
   useEffect(() => {
-    fetch(`${apiBase}/api/health`).then((r) => setConnected(r.ok)).catch(() => setConnected(false));
-    const socketUrl = apiBase.replace(/^http/, "ws") + "/events";
-    const socket = new WebSocket(socketUrl);
-    socket.onmessage = (message) => {
+    let stopped = false;
+    let socket: WebSocket | null = null;
+    let retry: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRetry = () => {
+      if (!stopped && !retry) retry = setTimeout(() => { retry = null; void connect(); }, 900);
+    };
+    const handleMessage = (message: MessageEvent) => {
       const payload = JSON.parse(String(message.data));
       if (payload.schemaVersion === 1) {
         const next = nativeEvent(payload);
@@ -150,7 +211,22 @@ export function Visualizer() {
       if (payload.type === "job-status") setJobMessage(payload.status === "complete" ? "Encode complete — HEVC and MP4 are ready." : payload.message || payload.status);
       if (payload.type === "warning") setJobMessage(payload.message);
     };
-    return () => socket.close();
+    const connect = async () => {
+      try {
+        const health = await fetch(`${apiBase}/api/health`, { cache: "no-store" });
+        if (!health.ok || stopped) throw new Error("Local encoder is not ready");
+        socket = new WebSocket(apiBase.replace(/^http/, "ws") + "/events");
+        socket.onopen = () => setConnected(true);
+        socket.onmessage = handleMessage;
+        socket.onerror = () => socket?.close();
+        socket.onclose = () => { setConnected(false); scheduleRetry(); };
+      } catch {
+        setConnected(false);
+        scheduleRetry();
+      }
+    };
+    void connect();
+    return () => { stopped = true; if (retry) clearTimeout(retry); socket?.close(); };
   }, [apiBase]);
 
   useEffect(() => {
@@ -182,6 +258,7 @@ export function Visualizer() {
   }, [step]);
 
   const event = events[cursor] ?? demoEvents[0];
+  const lesson = lessonMeta[event.phase];
   const progress = useMemo(() => ((cursor + 1) / Math.max(1, events.length)) * 100, [cursor, events.length]);
   const sourceFrameUrl = runId ? `${apiBase}/api/jobs/${runId}/frames/${event.frame}.png` : null;
 
@@ -193,12 +270,21 @@ export function Visualizer() {
     setJobMessage("");
   }
 
+  function openFilePicker() {
+    if (!fileInput.current) return;
+    fileInput.current.value = "";
+    fileInput.current.click();
+  }
+
   async function startEncode() {
     if (!selectedFile) return;
-    setJobMessage("Copying source to the local encoder…");
+    setJobMessage("Checking the local encoder…");
     setUploadProgress(0);
     let uploaded: { sourceId: string; sourceName: string };
     try {
+      await waitForEncoder(apiBase);
+      setConnected(true);
+      setJobMessage("Copying source to the local encoder…");
       uploaded = await uploadSource(apiBase, selectedFile, setUploadProgress);
     } catch (error) {
       setUploadProgress(null);
@@ -237,22 +323,22 @@ export function Visualizer() {
 
       <section className="workspace">
         <aside className="stage-rail" aria-label="Encoding stages">
-          <div className="rail-title">PIPELINE</div>
+          <div className="rail-title"><span>LEARN THE PIPELINE</span><strong>Follow one picture through x265</strong></div>
           {phases.map((phase, index) => {
             const active = phase === event.phase;
             const passed = phases.indexOf(event.phase) > index;
             return (
-              <button key={phase} className={`stage-item ${active ? "active" : ""} ${passed ? "passed" : ""}`} onClick={() => setCursor(Math.floor(cursor / 8) * 8 + index)}>
-                <span className="stage-index">{phaseMeta[phase].short}</span>
-                <span>{phaseMeta[phase].label}</span>
+              <button key={phase} className={`stage-item ${active ? "active" : ""} ${passed ? "passed" : ""}`} onClick={() => setCursor(Math.min(events.length - 1, Math.floor(cursor / 8) * 8 + index))}>
+                <span className="stage-index">{index + 1}</span>
+                <span className="stage-copy"><strong>{phaseMeta[phase].label}</strong><small>{lessonMeta[phase].question}</small></span>
                 {active && <i />}
               </button>
             );
           })}
           <div className="rail-foot">
-            <span>TRACE MODE</span>
-            <strong>Guided · deterministic</strong>
-            <small>1 frame worker · WPP off</small>
+            <span>{runId ? "LIVE TRACE" : "GUIDED DEMO"}</span>
+            <strong>{runId ? source : "Open a video when you are ready"}</strong>
+            <small>Use ← and → to examine one decision at a time.</small>
           </div>
         </aside>
 
@@ -260,7 +346,7 @@ export function Visualizer() {
           <div className="view-tabs" role="tablist" aria-label="Visualization level">
             {(["frame", "stream", "video"] as const).map((tab) => (
               <button key={tab} role="tab" aria-selected={view === tab} className={view === tab ? "active" : ""} onClick={() => setView(tab)}>
-                {tab === "frame" ? "Frame lab" : tab === "stream" ? "Bitstream" : "Video timeline"}
+                {tab === "frame" ? "Picture decisions" : tab === "stream" ? "Bitstream anatomy" : "Whole-video story"}
               </button>
             ))}
             <span className="view-context">FRAME {String(event.frame).padStart(4, "0")} <b>{event.frameType}</b> · POC {event.poc}</span>
@@ -271,11 +357,11 @@ export function Visualizer() {
               <div className="canvas-card">
                 <div className="canvas-head">
                   <div>
-                    <span className="eyebrow">RECONSTRUCTION VIEW</span>
-                    <strong>Decoded picture + encoder overlay</strong>
+                    <span className="eyebrow">WHAT TO LOOK AT</span>
+                    <strong>{overlayMeta[overlay].help}</strong>
                   </div>
                   <div className="overlay-tabs" aria-label="Frame overlay">
-                    {(["partitions", "qp", "motion", "residual"] as const).map((item) => <button key={item} className={overlay === item ? "active" : ""} onClick={() => setOverlay(item)}>{item}</button>)}
+                    {(["partitions", "qp", "motion", "residual"] as const).map((item) => <button key={item} aria-pressed={overlay === item} className={overlay === item ? "active" : ""} onClick={() => setOverlay(item)}>{overlayMeta[item].label}</button>)}
                   </div>
                 </div>
                 <div className={`video-canvas overlay-${overlay}`}>
@@ -291,7 +377,7 @@ export function Visualizer() {
                     {heatCells.map((cell, i) => <span key={i} className={`${cell.mode} ${event.ctu && i === event.ctu.y * 12 + event.ctu.x ? "current" : ""}`} style={{ "--qp": cell.qp } as React.CSSProperties}><i>{overlay === "qp" ? cell.qp : ""}</i></span>)}
                   </div>
                   {overlay === "motion" && <div className="motion-field">{Array.from({ length: 18 }, (_, i) => <span key={i} style={{ left: `${8 + (i % 6) * 16}%`, top: `${18 + Math.floor(i / 6) * 27}%`, transform: `rotate(${(i * 23) % 110 - 55}deg)` }}>→</span>)}</div>}
-                  <div className="canvas-badge">{overlay.toUpperCase()} OVERLAY</div>
+                  <div className="canvas-badge">{overlayMeta[overlay].label.toUpperCase()}</div>
                   <div className="pixel-readout">CTU {event.ctu ? `${event.ctu.x}, ${event.ctu.y}` : "—"}<b>{event.ctu?.size ?? 64}×{event.ctu?.size ?? 64}</b></div>
                 </div>
                 <div className="legend">
@@ -300,20 +386,28 @@ export function Visualizer() {
                 </div>
               </div>
 
-              <div className="side-stack">
-                <section className="operation-card">
-                  <div className="operation-head"><span className="live-pulse" /> NOW ENCODING <b>{phaseMeta[event.phase].short}</b></div>
-                  <span className="operation-count">STEP {event.seq + 1} / {runId ? "LIVE" : events.length}</span>
-                  <h1>{event.title}</h1>
-                  <p>{event.summary}</p>
-                  {event.ctu && <div className="decision-box"><span>SELECTED MODE</span><strong>{event.ctu.mode}</strong><small>CTU {event.ctu.x},{event.ctu.y} · {event.ctu.size} px · QP {event.ctu.qp}</small></div>}
-                  <button className="explain-toggle" aria-expanded={detailOpen} onClick={() => setDetailOpen((v) => !v)}>{detailOpen ? "Hide codec detail" : "Why is x265 doing this?"}<span>{detailOpen ? "−" : "+"}</span></button>
-                  {detailOpen && <p className="codec-detail">{event.detail}</p>}
-                </section>
-                <section className="metric-grid">
-                  {Object.entries(event.metrics).map(([label, value], i) => <div key={label}><span>{label}</span><strong>{value}</strong><small>{i === 0 ? "frame decision" : i === 1 ? "+3.8% vs prev" : i === 2 ? "measured" : "VBV"}</small></div>)}
-                </section>
-              </div>
+              <aside className="learning-panel" aria-label="Current codec lesson">
+                <div className="lesson-heading">
+                  <span className="lesson-step">STAGE {phases.indexOf(event.phase) + 1} OF {phases.length} · EVENT {event.seq + 1}</span>
+                  <h1>{lesson.question}</h1>
+                  <p><strong>{event.title}.</strong> {event.summary}</p>
+                </div>
+                <div className="lesson-flow">
+                  <section><span>WHAT X265 IS DOING</span><p>{lesson.what}</p></section>
+                  <section><span>WHY IT HELPS</span><p>{lesson.why}</p></section>
+                  <section className="watch-section"><span>WATCH THE PICTURE</span><p>{lesson.watch}</p></section>
+                </div>
+                {event.ctu && <div className="decision-box"><span>CURRENT BLOCK DECISION</span><strong>{event.ctu.mode}</strong><small>Block {event.ctu.x},{event.ctu.y} · {event.ctu.size}×{event.ctu.size} pixels · QP {event.ctu.qp}</small></div>}
+                <div className="metric-explainer">
+                  <h2>How to read these numbers</h2>
+                  {Object.entries(event.metrics).slice(0, 4).map(([label, value]) => {
+                    const guide = metricGuide(label);
+                    return <div className="metric-row" key={label}><span><strong>{friendlyMetric(label)}</strong><small>{guide}</small></span><b>{value}</b></div>;
+                  })}
+                </div>
+                <button className="explain-toggle" aria-expanded={detailOpen} onClick={() => setDetailOpen((value) => !value)}>{detailOpen ? "Hide trace provenance" : "Where did this event come from?"}<span>{detailOpen ? "−" : "+"}</span></button>
+                {detailOpen && <p className="codec-detail">{event.detail}</p>}
+              </aside>
             </div>
           )}
 
@@ -368,7 +462,7 @@ export function Visualizer() {
               ) : (
                 <div><strong>Drop a video here</strong><span>or choose one from your computer</span></div>
               )}
-              <button type="button" className="button picker-button" onClick={() => fileInput.current?.click()}>{selectedFile ? "Choose another" : "Choose video"}</button>
+              <button type="button" className="button picker-button" onClick={openFilePicker}>{selectedFile ? "Choose another" : "Choose video"}</button>
             </div>
             <p className="picker-note">The file is copied directly to the local encoder when you start the trace.</p>
             <div className="form-grid"><label>Preset<select value={preset} onChange={(e) => setPreset(e.target.value)}><option>ultrafast</option><option>fast</option><option>medium</option><option>slow</option><option>veryslow</option></select></label><label>Rate control<select defaultValue="CRF"><option>CRF</option></select></label><label>CRF<input type="number" value={crf} onChange={(e) => setCrf(Number(e.target.value))} min="0" max="51" /></label><label>Trace mode<select defaultValue="guided"><option value="guided">Guided</option></select></label></div>
@@ -394,6 +488,8 @@ function uploadSource(apiBase: string, file: File, onProgress: (progress: number
       if (event.lengthComputable) onProgress(Math.min(99, Math.round((event.loaded / event.total) * 100)));
     };
     request.onerror = () => reject(new Error("The local encoder could not receive the selected file"));
+    request.onabort = () => reject(new Error("Opening the selected file was cancelled"));
+    request.ontimeout = () => reject(new Error("The local encoder stopped responding while opening the file"));
     request.onload = () => {
       let payload: { sourceId?: string; sourceName?: string; error?: string } = {};
       try { payload = JSON.parse(request.responseText); } catch {}
@@ -408,11 +504,41 @@ function uploadSource(apiBase: string, file: File, onProgress: (progress: number
   });
 }
 
+async function waitForEncoder(apiBase: string) {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      const response = await fetch(`${apiBase}/api/health`, { cache: "no-store", signal: AbortSignal.timeout(800) });
+      if (response.ok) return;
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+  throw new Error("The local encoder did not start. Restart viscodec and try again.");
+}
+
 function formatBytes(bytes: number) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
   return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+}
+
+function friendlyMetric(label: string) {
+  if (label.toLowerCase() === "qp") return "Quantizer (QP)";
+  if (label.toLowerCase().includes("satd")) return "Prediction cost (SATD)";
+  return label.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function metricGuide(label: string) {
+  const key = label.toLowerCase();
+  if (key === "qp" || key.includes("quant")) return "Lower keeps more detail; higher usually makes a smaller stream.";
+  if (key.includes("frame") && key.includes("bit")) return "How much of the stream this picture consumed.";
+  if (key.includes("satd")) return "A fast estimate of prediction error. Lower candidates are easier to code.";
+  if (key.includes("buffer")) return "How full the rate-control buffer is; extremes can force QP changes.";
+  if (key.includes("cost")) return "Rate-distortion score: visible error plus the price of signaling bits. Lower wins.";
+  if (key.includes("depth")) return "How far the block tree was split. Greater depth means smaller blocks.";
+  if (key.includes("size") || key.includes("bytes")) return "Compressed data produced by this decision.";
+  if (key.includes("poc") || key.includes("order")) return "The picture's position in display or encode order.";
+  return "A value reported by the running encoder at this checkpoint.";
 }
 
 function nativeEvent(payload: NativePayload): TraceEvent {

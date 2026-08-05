@@ -13,9 +13,10 @@ test("server-renders the viscodec application shell", async () => {
   assert.equal(response.status, 200);
   const html = await response.text();
   assert.match(html, /<title>viscodec — See compression happen<\/title>/i);
-  assert.match(html, /Frame lab/);
-  assert.match(html, /Bitstream/);
-  assert.match(html, /Video timeline/);
-  assert.match(html, /Guided · deterministic/);
+  assert.match(html, /Picture decisions/);
+  assert.match(html, /Bitstream anatomy/);
+  assert.match(html, /Whole-video story/);
+  assert.match(html, /Follow one picture through x265/);
+  assert.match(html, /How to read these numbers/);
   assert.doesNotMatch(html, /codex-preview|Your site is taking shape|react-loading-skeleton/i);
 });
