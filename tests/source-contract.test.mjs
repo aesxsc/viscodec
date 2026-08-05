@@ -16,3 +16,17 @@ test("private runtime artifacts are excluded from git", async () => {
   const ignore = await readFile(new URL("../.gitignore", import.meta.url), "utf8");
   for (const path of [".viscodec/", "outputs/", "sessions/", "traces/", ".env"]) assert.match(ignore, new RegExp(path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 });
+
+test("local control has no session token and source selection uses a file input", async () => {
+  const [server, visualizer, launcher, readme] = await Promise.all([
+    readFile(new URL("../server/index.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/Visualizer.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../scripts/start.mjs", import.meta.url), "utf8"),
+    readFile(new URL("../README.md", import.meta.url), "utf8"),
+  ]);
+  const productSource = [server, visualizer, launcher, readme].join("\n");
+  assert.doesNotMatch(productSource, /VISCODEC_TOKEN|x-viscodec-token|session token|[?&]token=/i);
+  assert.match(visualizer, /type="file"/);
+  assert.match(visualizer, /accept="video\/\*/);
+  assert.match(server, /\/api\/sources/);
+});

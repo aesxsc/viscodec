@@ -112,28 +112,29 @@ export function Visualizer() {
   const [connected, setConnected] = useState(false);
   const [events, setEvents] = useState<TraceEvent[]>(demoEvents);
   const [runId, setRunId] = useState<string | null>(null);
-  const [sourcePath, setSourcePath] = useState("");
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [sourceMeta, setSourceMeta] = useState("1920×1080 · 24 fps · 00:12");
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [preset, setPreset] = useState("medium");
   const [crf, setCrf] = useState(28);
   const [advanced, setAdvanced] = useState("");
   const [jobMessage, setJobMessage] = useState("");
-  const [apiConfig] = useState(() => {
-    if (typeof window === "undefined") return { base: "http://127.0.0.1:4317", token: "" };
+  const [apiBase] = useState(() => {
+    if (typeof window === "undefined") return "http://127.0.0.1:4317";
     const params = new URLSearchParams(window.location.search);
-    return { base: params.get("api") || "http://127.0.0.1:4317", token: params.get("token") || "" };
+    return params.get("api") || "http://127.0.0.1:4317";
   });
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const fileInput = useRef<HTMLInputElement | null>(null);
 
   const command = useCallback(async (name: "step" | "pause" | "resume" | "cancel") => {
     if (!runId) return;
-    await fetch(`${apiConfig.base}/api/jobs/${runId}/${name}`, { method: "POST", headers: { "x-viscodec-token": apiConfig.token } });
-  }, [runId, apiConfig]);
+    await fetch(`${apiBase}/api/jobs/${runId}/${name}`, { method: "POST" });
+  }, [runId, apiBase]);
 
   useEffect(() => {
-    const config = apiConfig;
-    fetch(`${config.base}/api/health`).then((r) => setConnected(r.ok)).catch(() => setConnected(false));
-    if (!config.token) return;
-    const socketUrl = config.base.replace(/^http/, "ws") + `/events?token=${encodeURIComponent(config.token)}`;
+    fetch(`${apiBase}/api/health`).then((r) => setConnected(r.ok)).catch(() => setConnected(false));
+    const socketUrl = apiBase.replace(/^http/, "ws") + "/events";
     const socket = new WebSocket(socketUrl);
     socket.onmessage = (message) => {
       const payload = JSON.parse(String(message.data));
@@ -150,7 +151,7 @@ export function Visualizer() {
       if (payload.type === "warning") setJobMessage(payload.message);
     };
     return () => socket.close();
-  }, [apiConfig]);
+  }, [apiBase]);
 
   useEffect(() => {
     if (!playing) return;
@@ -182,12 +183,32 @@ export function Visualizer() {
 
   const event = events[cursor] ?? demoEvents[0];
   const progress = useMemo(() => ((cursor + 1) / Math.max(1, events.length)) * 100, [cursor, events.length]);
-  const sourceFrameUrl = runId ? `${apiConfig.base}/api/jobs/${runId}/frames/${event.frame}.png?token=${encodeURIComponent(apiConfig.token)}` : null;
+  const sourceFrameUrl = runId ? `${apiBase}/api/jobs/${runId}/frames/${event.frame}.png` : null;
+
+  function chooseFile(file: File | null) {
+    if (!file) return;
+    setSelectedFile(file);
+    setSource(file.name);
+    setSourceMeta(`${formatBytes(file.size)} · ${file.type || "video"}`);
+    setJobMessage("");
+  }
 
   async function startEncode() {
+    if (!selectedFile) return;
+    setJobMessage("Copying source to the local encoder…");
+    setUploadProgress(0);
+    let uploaded: { sourceId: string; sourceName: string };
+    try {
+      uploaded = await uploadSource(apiBase, selectedFile, setUploadProgress);
+    } catch (error) {
+      setUploadProgress(null);
+      setJobMessage(error instanceof Error ? error.message : "Could not open the selected video");
+      return;
+    }
     setJobMessage("Preparing source…");
-    const response = await fetch(`${apiConfig.base}/api/jobs`, { method: "POST", headers: { "content-type": "application/json", "x-viscodec-token": apiConfig.token }, body: JSON.stringify({ sourcePath, settings: { preset, rateControl: "crf", value: crf, bitDepth: 8, advanced, guided: true } }) });
+    const response = await fetch(`${apiBase}/api/jobs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sourceId: uploaded.sourceId, settings: { preset, rateControl: "crf", value: crf, bitDepth: 8, advanced, guided: true } }) });
     const result = await response.json();
+    setUploadProgress(null);
     if (!response.ok) { setJobMessage(result.error || result.errors?.join(", ") || "Could not start encode"); return; }
     setRunId(result.runId); setSource(result.sourceName); setEvents([]); setCursor(0); setSettingsOpen(false); setJobMessage("Waiting at the first safe checkpoint.");
   }
@@ -203,7 +224,7 @@ export function Visualizer() {
         <div className="source-pill" title={source}>
           <span className="source-dot" />
           <span className="source-name">{source}</span>
-          <span className="source-meta">1920×1080 · 24 fps · 00:12</span>
+          <span className="source-meta">{sourceMeta}</span>
         </div>
         <div className="header-actions">
           <span className={`runtime-state ${connected ? "online" : "demo"}`}>
@@ -319,9 +340,79 @@ export function Visualizer() {
         <label className="speed-control">SPEED<select value={speed} onChange={(e) => setSpeed(Number(e.target.value))}><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="12">MAX</option></select></label>
       </footer>
 
-      {settingsOpen && <div className="modal-backdrop" onMouseDown={() => setSettingsOpen(false)}><section className="settings-modal" role="dialog" aria-modal="true" aria-label="Encoder settings" onMouseDown={(e) => e.stopPropagation()}><button className="modal-close" onClick={() => setSettingsOpen(false)}>×</button><span className="eyebrow">NEW TRACE SESSION</span><h2>Open a video with libx265</h2><label className="advanced-label source-path-label">Source path<input value={sourcePath} onChange={(e) => setSourcePath(e.target.value)} placeholder="C:\\Videos\\source.mp4 or /videos/source.mp4" /></label><div className="form-grid"><label>Preset<select value={preset} onChange={(e) => setPreset(e.target.value)}><option>ultrafast</option><option>fast</option><option>medium</option><option>slow</option><option>veryslow</option></select></label><label>Rate control<select defaultValue="CRF"><option>CRF</option></select></label><label>CRF<input type="number" value={crf} onChange={(e) => setCrf(Number(e.target.value))} min="0" max="51" /></label><label>Trace mode<select defaultValue="guided"><option value="guided">Guided</option></select></label></div><label className="advanced-label">Advanced x265 options<textarea value={advanced} onChange={(e) => setAdvanced(e.target.value)} placeholder="key=value:key=value" /></label><div className="modal-note"><Icon name="layers" /><div><strong>Guided trace changes scheduling</strong><p>Frame threads are set to 1 and WPP is disabled so safe checkpoints remain deterministic. Coding decisions remain genuine.</p></div></div>{jobMessage && <p className="job-message">{jobMessage}</p>}<button className="button primary" disabled={!connected || !sourcePath} onClick={() => void startEncode()}>{connected ? "Start guided encode" : "Start the local service first"}</button></section></div>}
+      {settingsOpen && (
+        <div className="modal-backdrop" onMouseDown={() => setSettingsOpen(false)}>
+          <section className="settings-modal" role="dialog" aria-modal="true" aria-label="Open source video" onMouseDown={(e) => e.stopPropagation()}>
+            <button className="modal-close" aria-label="Close source selector" onClick={() => setSettingsOpen(false)}>×</button>
+            <span className="eyebrow">NEW TRACE SESSION</span>
+            <h2>Select a source video</h2>
+            <input
+              ref={fileInput}
+              hidden
+              id="source-video"
+              type="file"
+              accept="video/*,.mkv,.y4m,.yuv,.hevc,.h265"
+              onChange={(e) => chooseFile(e.target.files?.[0] || null)}
+            />
+            <div
+              className={`source-picker ${selectedFile ? "has-file" : ""}`}
+              onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; }}
+              onDrop={(e) => { e.preventDefault(); chooseFile(e.dataTransfer.files?.[0] || null); }}
+            >
+              <span className="picker-icon"><Icon name="upload" /></span>
+              {selectedFile ? (
+                <div className="selected-source">
+                  <strong title={selectedFile.name}>{selectedFile.name}</strong>
+                  <span>{formatBytes(selectedFile.size)} · {selectedFile.type || "video source"}</span>
+                </div>
+              ) : (
+                <div><strong>Drop a video here</strong><span>or choose one from your computer</span></div>
+              )}
+              <button type="button" className="button picker-button" onClick={() => fileInput.current?.click()}>{selectedFile ? "Choose another" : "Choose video"}</button>
+            </div>
+            <p className="picker-note">The file is copied directly to the local encoder when you start the trace.</p>
+            <div className="form-grid"><label>Preset<select value={preset} onChange={(e) => setPreset(e.target.value)}><option>ultrafast</option><option>fast</option><option>medium</option><option>slow</option><option>veryslow</option></select></label><label>Rate control<select defaultValue="CRF"><option>CRF</option></select></label><label>CRF<input type="number" value={crf} onChange={(e) => setCrf(Number(e.target.value))} min="0" max="51" /></label><label>Trace mode<select defaultValue="guided"><option value="guided">Guided</option></select></label></div>
+            <label className="advanced-label">Advanced x265 options<textarea value={advanced} onChange={(e) => setAdvanced(e.target.value)} placeholder="key=value:key=value" /></label>
+            <div className="modal-note"><Icon name="layers" /><div><strong>Guided trace changes scheduling</strong><p>Frame threads are set to 1 and WPP is disabled so safe checkpoints remain deterministic. Coding decisions remain genuine.</p></div></div>
+            {uploadProgress !== null && <div className="upload-progress" aria-label={`Source upload ${uploadProgress}%`}><span style={{ width: `${uploadProgress}%` }} /></div>}
+            {jobMessage && <p className="job-message">{jobMessage}</p>}
+            <button className="button primary" disabled={!connected || !selectedFile || uploadProgress !== null} onClick={() => void startEncode()}>{connected ? uploadProgress !== null ? `Opening source… ${uploadProgress}%` : "Start guided encode" : "Start the local service first"}</button>
+          </section>
+        </div>
+      )}
     </main>
   );
+}
+
+function uploadSource(apiBase: string, file: File, onProgress: (progress: number) => void) {
+  return new Promise<{ sourceId: string; sourceName: string }>((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open("POST", `${apiBase}/api/sources`);
+    request.setRequestHeader("content-type", file.type || "application/octet-stream");
+    request.setRequestHeader("x-viscodec-filename", encodeURIComponent(file.name));
+    request.upload.onprogress = (event) => {
+      if (event.lengthComputable) onProgress(Math.min(99, Math.round((event.loaded / event.total) * 100)));
+    };
+    request.onerror = () => reject(new Error("The local encoder could not receive the selected file"));
+    request.onload = () => {
+      let payload: { sourceId?: string; sourceName?: string; error?: string } = {};
+      try { payload = JSON.parse(request.responseText); } catch {}
+      if (request.status < 200 || request.status >= 300 || !payload.sourceId || !payload.sourceName) {
+        reject(new Error(payload.error || "The local encoder rejected the selected file"));
+        return;
+      }
+      onProgress(100);
+      resolve({ sourceId: payload.sourceId, sourceName: payload.sourceName });
+    };
+    request.send(file);
+  });
+}
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
 }
 
 function nativeEvent(payload: NativePayload): TraceEvent {
