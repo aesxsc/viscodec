@@ -41,7 +41,7 @@
     "concurrently": "^10.0.4",
     "cross-env": "^10.1.0",
     "eslint": "9.39.4",
-    "eslint-config-next": "16.2.6",
+    "eslint-config-next": "16.2.12",
     "react-server-dom-webpack": "^19.2.8",
     "tailwindcss": "4.2.1",
     "tsx": "^4.23.7",
